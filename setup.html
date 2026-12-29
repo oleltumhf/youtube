@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>MOVIE MAX music server</title>
+<style>
+  body { margin: 0; background: #101012; color: #f4f4f5; font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 520px; margin: 0 auto; padding: 48px 20px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .state { color: #b4b4bb; margin: 0 0 28px; }
+  ol { padding-left: 20px; color: #d7d7dc; }
+  li { margin-bottom: 8px; }
+  form { margin-top: 28px; display: grid; gap: 16px; }
+  label { display: grid; gap: 6px; font-weight: 600; font-size: 14px; }
+  input { font: inherit; color: inherit; background: #1d1d21; border: 1px solid #3a3a42; border-radius: 10px; padding: 11px 12px; }
+  button { font: inherit; font-weight: 700; background: #e3202b; color: #fff; border: 0; border-radius: 10px; padding: 13px; cursor: pointer; }
+  button:disabled { opacity: .6; }
+  .note { padding: 12px 14px; border-radius: 10px; font-weight: 600; }
+  .good { background: #12351f; color: #9ff0bb; }
+  .bad { background: #3d1518; color: #ffb9bd; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Music server</h1>
+  <p class="state">YouTube login: {{LOGIN}}</p>
+  {{NOTE}}
+  <ol>
+    <li>On a computer, open a private (incognito) window and sign in to YouTube with a <b>spare</b> account, never your main one.</li>
+    <li>In that same window, open youtube.com/robots.txt and export the cookies with the "Get cookies.txt LOCALLY" extension.</li>
+    <li>Close the private window at once, so YouTube doesn't change the login.</li>
+    <li>Upload the file here.</li>
+  </ol>
+  <form method="post" action="/setup" enctype="multipart/form-data" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Testing on YouTube, up to 90 seconds…'">
+    <label>Password (your ADMIN_PASSWORD) <input type="password" name="password" autocomplete="current-password" required></label>
+    <label>cookies.txt <input type="file" name="cookies" accept=".txt,text/plain" required></label>
+    <button type="submit">Save and test</button>
+  </form>
+</main>
+</body>
+</html>

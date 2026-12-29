@@ -1,0 +1,14 @@
+# Render blueprint: New → Blueprint → pick this repository.
+services:
+  - type: web
+    name: moviemax-music
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: MAX_CACHE_GB
+        value: "1"
+      - key: MAX_JOBS
+        value: "1"
