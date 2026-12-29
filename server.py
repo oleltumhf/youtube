@@ -28,6 +28,7 @@ from urllib.parse import quote, urlsplit
 from aiohttp import web
 
 SERVICE = "moviemax-music"
+BUILD = 2
 HERE = Path(__file__).parent
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 FILES = DATA / "files"
@@ -45,10 +46,21 @@ MAX_WAITING = 40
 MAX_CACHE = float(os.environ.get("MAX_CACHE_GB", "4")) * 1024**3
 MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "30"))
 PROXY = os.environ.get("YTDLP_PROXY", "")
-YTDLP = os.environ.get("YTDLP_CMD", f"{sys.executable} -m yt_dlp").split()
+# yt-dlp runs through this same file (see run_ytdlp), so a missing player address can be repaired.
+YTDLP = os.environ.get("YTDLP_CMD", f"{sys.executable} {Path(__file__).resolve()} --ytdlp").split()
 LINK_SECONDS = 12 * 3600
 NEW_PER_HOUR = 40
 TEST_VIDEO = "jNQXAC9IVRw"  # the first YouTube video: 19 seconds
+
+# Ways of asking YouTube, tried in this order until one gives the file: (name, use the login, YouTube apps).
+# An empty app list leaves the choice to yt-dlp.
+WAYS = (
+    ("login", True, ""),
+    ("login-web", True, "web_embedded,mweb,web_safari"),
+    ("login-tv", True, "tv,web_music"),
+    ("open", False, ""),
+    ("open-app", False, "visionos,ios_producer,web_embedded"),
+)
 
 HEIGHTS = (360, 480, 720, 1080)
 FORMATS = {**{str(h): "mp4" for h in HEIGHTS}, "mp3": "mp3"}
@@ -67,7 +79,8 @@ jobs: dict[str, dict] = {}
 slots = asyncio.Semaphore(MAX_JOBS)
 recent: dict[str, deque] = defaultdict(deque)
 bad_passwords: deque = deque()
-state = {"login_ok": None, "version": ""}
+state = {"login_ok": None, "version": "", "way": WAYS[0][0]}
+problems: deque = deque(maxlen=12)  # short reasons for /health, never addresses or login data
 tasks: set[asyncio.Task] = set()
 
 
@@ -159,7 +172,21 @@ def why(log: str) -> str:
     return "failed"
 
 
-def command(video: str, fmt: str, folder: str, cookies: str | None) -> list[str]:
+def reason(log: str) -> str:
+    """The error line of a yt-dlp log, short and without links or network addresses."""
+    lines = [line for line in log.split("\n") if line.startswith("ERROR")] or log.split("\n")[-1:]
+    text = re.sub(r"https?://\S+", "", lines[-1])
+    text = re.sub(r"\b\d{1,3}(\.\d{1,3}){3}\b|\b(?:[0-9a-fA-F]{0,4}:){3,}[0-9a-fA-F]{0,4}", "(address)", text)
+    return text.split("; please report")[0].strip()[:200]
+
+
+def ways(has_login: bool) -> list[tuple[str, bool, str]]:
+    """The way that worked last goes first."""
+    usable = [w for w in WAYS if has_login or not w[1]]
+    return sorted(usable, key=lambda w: w[0] != state["way"])
+
+
+def command(video: str, fmt: str, folder: str, cookies: str | None, apps: str = "") -> list[str]:
     cmd = [
         *YTDLP, "--ignore-config", "--no-playlist", "--no-warnings", "--newline", "--progress", "--no-simulate",
         "--retries", "5", "--fragment-retries", "5", "--concurrent-fragments", "4", "--no-mtime",
@@ -177,6 +204,8 @@ def command(video: str, fmt: str, folder: str, cookies: str | None) -> list[str]
             "-f", "bv*+ba/b", "-S", f"res:{fmt},vcodec:h264,acodec:aac,ext:mp4:m4a",
             "--merge-output-format", "mp4", "--remux-video", "mp4",
         ]
+    if apps:
+        cmd += ["--extractor-args", f"youtube:player_client={apps}"]
     if cookies:
         cmd += ["--cookies", cookies]
     if PROXY:
@@ -205,6 +234,48 @@ async def index_first(made: Path) -> Path:
     return ready if await proc.wait() == 0 and ready.exists() else made
 
 
+async def run(job: dict, cmd: list[str]) -> tuple[bool, dict, str]:
+    """Runs yt-dlp once: whether it finished, what it said about the video, and its log."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, limit=4 * 1024 * 1024,
+        start_new_session=True,
+    )
+    meta: dict = {}
+    log: deque = deque(maxlen=40)
+    passes, last = 0, 100.0
+
+    async def read():
+        nonlocal passes, last
+        async for raw in proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("PCT "):
+                found = re.search(r"[\d.]+", line)
+                pct = float(found.group()) if found else 0.0
+                if pct < last:  # picture first, then sound
+                    passes += 1
+                last = pct
+                share = pct * 0.85 if passes <= 1 else 85 + pct * 0.12
+                job["progress"] = max(job["progress"], round(min(97, share)))
+            elif line.startswith("META "):
+                meta.update(json.loads(line[5:]))
+            elif line.startswith("SIZES "):
+                meta["heights"] = heights(json.loads(line[6:]))
+            elif line:
+                log.append(line)
+        await proc.wait()
+
+    try:
+        await asyncio.wait_for(read(), 15 * 60)
+    except asyncio.TimeoutError:
+        os.killpg(proc.pid, 9)
+        return False, meta, "took longer than 15 minutes"
+    return proc.returncode == 0, meta, "\n".join(log) or f"stopped with {proc.returncode}"
+
+
+# When every way fails, the visitor sees the most telling answer.
+WEIGHT = ("too_long", "login", "unavailable", "failed")
+
+
 async def fetch(key: str):
     job = jobs[key]
     video, fmt = key.split(".")
@@ -212,64 +283,50 @@ async def fetch(key: str):
     try:
         async with slots:
             job["status"] = "working"
-            # Each run gets its own copy: yt-dlp writes renewed cookies back to the file it was given.
-            cookies, stamp = None, None
-            if COOKIES.exists():
-                cookies, stamp = f"{folder}/cookies.txt", COOKIES.stat().st_mtime_ns
-                shutil.copyfile(COOKIES, cookies)
-            proc = await asyncio.create_subprocess_exec(
-                *command(video, fmt, folder, cookies),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, limit=4 * 1024 * 1024,
-                start_new_session=True,
-            )
-            meta: dict = {}
-            log: deque = deque(maxlen=40)
-            passes, last = 0, 100.0
-
-            async def read():
-                nonlocal passes, last
-                async for raw in proc.stdout:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if line.startswith("PCT "):
-                        found = re.search(r"[\d.]+", line)
-                        pct = float(found.group()) if found else 0.0
-                        if pct < last:  # picture first, then sound
-                            passes += 1
-                        last = pct
-                        share = pct * 0.85 if passes <= 1 else 85 + pct * 0.12
-                        job["progress"] = max(job["progress"], round(min(97, share)))
-                    elif line.startswith("META "):
-                        meta.update(json.loads(line[5:]))
-                    elif line.startswith("SIZES "):
-                        meta["heights"] = heights(json.loads(line[6:]))
-                    elif line:
-                        log.append(line)
-                await proc.wait()
-
-            try:
-                await asyncio.wait_for(read(), 15 * 60)
-            except asyncio.TimeoutError:
-                os.killpg(proc.pid, 9)
-                raise RuntimeError("took longer than 15 minutes")
-
-            made = Path(folder) / f"out.{FORMATS[fmt]}"
-            if proc.returncode or not made.exists():
-                raise RuntimeError("\n".join(log) or f"stopped with {proc.returncode}")
+            codes: list[tuple[bool, str]] = []
+            for name, with_login, apps in ways(COOKIES.exists()):
+                # Each run gets its own copy: yt-dlp writes renewed cookies back to the file it was given.
+                cookies, stamp = None, None
+                if with_login:
+                    cookies, stamp = f"{folder}/cookies.txt", COOKIES.stat().st_mtime_ns
+                    shutil.copyfile(COOKIES, cookies)
+                done, meta, log = await run(job, command(video, fmt, folder, cookies, apps))
+                made = Path(folder) / f"out.{FORMATS[fmt]}"
+                if done and made.exists():
+                    break
+                code = why(log)
+                codes.append((with_login, code))
+                problems.append(f"{key} {name}: {reason(log)}")
+                print(f"[fetch] {key} {name} {code}: {log[-600:]}", flush=True)
+                if code == "too_long":
+                    break
+                for left in Path(folder).glob("out.*"):
+                    left.unlink(missing_ok=True)
+            else:
+                made = None
+            if not made or not made.exists():
+                asked = [c for login, c in codes if login]
+                if asked and all(c == "login" for c in asked):
+                    state["login_ok"] = False
+                # Without the login YouTube always asks to sign in; judge by the tries that had one.
+                code = min(asked or [c for _, c in codes], key=WEIGHT.index)
+                job.update(status="error", code=code, message=MESSAGES[code], at=time.time())
+                return
+            state["way"] = name
             if fmt != "mp3":
                 made = await index_first(made)
-            state["login_ok"] = True
-            if cookies and COOKIES.exists() and COOKIES.stat().st_mtime_ns == stamp:
-                write_private(COOKIES, Path(cookies).read_text())
+            if cookies:
+                state["login_ok"] = True
+                if COOKIES.exists() and COOKIES.stat().st_mtime_ns == stamp:
+                    write_private(COOKIES, Path(cookies).read_text())
             shutil.move(made, file_path(key))
             (FILES / f"{key}.json").write_text(json.dumps(meta))
             make_room()
         jobs.pop(key, None)
     except Exception as error:  # noqa: BLE001 - every failure is reported to the waiting page
-        code = why(str(error))
-        if code == "login":
-            state["login_ok"] = False
-        print(f"[fetch] {key} {code}: {str(error)[-600:]}", flush=True)
-        job.update(status="error", code=code, message=MESSAGES[code], at=time.time())
+        print(f"[fetch] {key} stopped: {error!r}", flush=True)
+        problems.append(f"{key} stopped: {type(error).__name__}")
+        job.update(status="error", code="failed", message=MESSAGES["failed"], at=time.time())
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -362,6 +419,7 @@ async def health_route(request: web.Request):
         {
             "service": SERVICE, "login": COOKIES.exists(), "login_ok": state["login_ok"],
             "ytdlp": state["version"], "files": sum(1 for _ in FILES.glob("*.json")),
+            "build": BUILD, "way": state["way"], "problems": list(problems),
         },
         headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
     )
@@ -404,7 +462,7 @@ async def setup_route(request: web.Request):
     file_path(key).unlink(missing_ok=True)
     jobs.pop(key, None)
     answer = prepare(key, "")
-    for _ in range(90):
+    for _ in range(240):
         if answer["status"] in ("ready", "error"):
             break
         await asyncio.sleep(1)
@@ -461,5 +519,40 @@ def build() -> web.Application:
     return app
 
 
+def repair_player_address(ie, original):
+    """yt-dlp stops with "No player URL available" when YouTube sends a signed-in server pages without
+    the address of its player. YouTube's public embed script always names the current player."""
+    found: dict[str, str] = {}
+
+    def extract(self, *ytcfgs, **options):
+        url = original(self, *ytcfgs, **options)
+        if url:
+            return url
+        if "id" not in found:
+            script = self._download_webpage(
+                "https://www.youtube.com/iframe_api", None, note="Asking YouTube for its player", fatal=False,
+            ) or ""
+            match = re.search(r"player\\?/([0-9a-fA-F]{8,})\\?/", script)
+            found["id"] = match.group(1) if match else ""
+        if not found["id"]:
+            return url
+        path = f"/s/player/{found['id']}/player_ias.vflset/en_US/base.js"
+        return original(self, {"PLAYER_JS_URL": path}, **options)
+
+    ie._extract_player_url = extract
+
+
+def run_ytdlp(args: list[str]):
+    import yt_dlp
+    from yt_dlp.extractor.youtube import YoutubeIE
+
+    if hasattr(YoutubeIE, "_extract_player_url"):
+        repair_player_address(YoutubeIE, YoutubeIE._extract_player_url)
+    yt_dlp.main(args)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--ytdlp"]:
+        run_ytdlp(sys.argv[2:])
+        sys.exit()
     web.run_app(build(), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), access_log=None)
